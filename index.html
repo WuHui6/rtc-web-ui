@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8"/>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <title>双人语音通话</title>
+    <div class="info">
+        用户ID：<span id="showUid"></span> <br>
+    </div>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+            font-family: "Microsoft YaHei", sans-serif;
+        }
+
+        body {
+            background: #f5f7fa;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            padding: 20px;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 500px;
+            background: white;
+            border-radius: 16px;
+            box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
+            padding: 30px;
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+        }
+
+        .title {
+            text-align: center;
+            font-size: 22px;
+            color: #333;
+            font-weight: bold;
+        }
+
+        #startBtn {
+            padding: 14px;
+            background: #4262ff;
+            color: white;
+            border: none;
+            border-radius: 10px;
+            font-size: 16px;
+            cursor: pointer;
+            transition: 0.2s;
+        }
+
+        #startBtn:hover {
+            background: #3351e5;
+        }
+
+        #startBtn:disabled {
+            background: #ccc;
+            cursor: not-allowed;
+        }
+
+        .chat-box {
+            height: 400px;
+            border: 1px solid #eee;
+            border-radius: 12px;
+            padding: 15px;
+            overflow-y: auto;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .message {
+            max-width: 70%;
+            padding: 10px 14px;
+            border-radius: 12px;
+            font-size: 14px;
+            line-height: 1.4;
+        }
+
+        .message.me {
+            align-self: flex-end;
+            background: #4262ff;
+            color: white;
+        }
+
+        .message.other {
+            align-self: flex-start;
+            background: #f1f3f5;
+            color: #333;
+        }
+
+        .status {
+            text-align: center;
+            color: #666;
+            font-size: 13px;
+        }
+
+        .info {
+            font-size: 14px;
+            color: #333;
+            line-height: 1.6;
+            padding: 10px 14px;
+            background: #f1f3f5;
+            border-radius: 10px;
+            margin-bottom: 10px;
+        }
+    </style>
+</head>
+
+<body>
+<div class="container">
+    <div class="title">双人实时语音通话</div>
+    <button id="startBtn">点击进入通话</button>
+    <div class="status" id="status">未连接</div>
+    <div class="chat-box" id="chatBox"></div>
+</div>
+
+<script>
+    // ====================== 从地址栏获取参数 ======================
+    function getQueryParam(name) {
+        const urlParams = new URLSearchParams(window.location.search);
+        return urlParams.get(name);
+    }
+
+    const uid = getQueryParam("uid") || "1";
+    const channel = getQueryParam("channel") || "test";
+    const serverIP = "120.77.84.76"; // 这里只填后端GO的IP
+
+    document.getElementById("showUid").innerText = uid;
+
+    // 自动拼接WebSocket地址
+    const WS_URL = `ws://${serverIP}:8080/ws?uid=${uid}&channel=${channel}`;
+
+    // ====================== 全局变量 ======================
+    let ws = null;
+    let audioContext = null;
+    let scriptProcessor = null;
+    let isConnected = false;
+
+    let playQueue = [];
+    let isPlaying = false;
+
+    let playAudioContext;     // 全局唯一音频上下文
+    let playNode;             // 全局唯一 ScriptProcessor
+    let playBuffer = [];      // 播放缓冲队列（合并播放）
+    
+    // 记录当前正在输入的消息气泡（用于流式字幕）
+    let currentMeMsg = null;    // 自己的消息
+    let currentOtherMsg = null; // 对方的消息
+
+    // ====================== 进入通话 ======================
+    document.getElementById("startBtn").onclick = () => {
+        if (isConnected) return;
+        startCall();
+    };
+
+    function startCall() {
+        ws = new WebSocket(WS_URL);
+        ws.binaryType = "arraybuffer";
+
+        ws.onopen = () => {
+            setStatus("已连接 → 通话中");
+            document.getElementById("startBtn").disabled = true;
+            isConnected = true;
+            initPlayer();
+            startRecord();
+        };
+
+        // ========== 收到后端发来的消息（对方的语音） ==========
+        ws.onmessage = (e) => {
+            try {
+                const msg = JSON.parse(e.data);
+                console.log("msg.tpye类别: ", msg.type)
+
+                // 自己的文本消息
+                if (msg.type === 1) {
+                    console.log("自己消息:", msg.text);
+                    addMessage(msg.text, "me");
+                } else if(msg.type === 2) { // 对方的文本消息
+                    console.log("对方消息：", msg.text);
+                    addMessage(msg.text, "other");
+                }else if (msg.type === 3) { // 音频PCM数据
+                    const pcmData = new Uint8Array(msg.pcmByte);
+                    playPCM(pcmData);
+                }else if (msg.type === 4) { // 对方的文本消息完成 
+                    finishMessage("other")
+                }else if (msg.type === 5) { // 自己的文本消息完成
+                    finishMessage("me")
+                }
+            } catch (err) {
+                console.error("消息解析错误:", err);
+            }
+        };
+
+        ws.onclose = () => {
+            setStatus("已断开");
+            isConnected = false;
+            document.getElementById("startBtn").disabled = false;
+        };
+    }
+
+    // ====================== 录音发送 ======================
+    function startRecord() {
+        audioContext = new AudioContext({ sampleRate: 16000 });
+        navigator.mediaDevices.getUserMedia({ audio: true }).then(stream => {
+            const source = audioContext.createMediaStreamSource(stream);
+            scriptProcessor = audioContext.createScriptProcessor(256, 1, 1);
+
+            source.connect(scriptProcessor);
+            scriptProcessor.connect(audioContext.destination);
+
+            scriptProcessor.onaudioprocess = (e) => {
+                if (!isConnected) return;
+                const floatData = e.inputBuffer.getChannelData(0);
+                const int16Data = float32ToInt16(floatData);
+                ws.send(int16Data);
+            };
+        });
+    }
+
+    // ====================== 音频格式转换 ======================
+    function float32ToInt16(float32Array) {
+        const len = float32Array.length;
+        const int16Array = new Int16Array(len);
+        for (let i = 0; i < len; i++) {
+            let s = float32Array[i];
+            if (s > 1) s = 1;
+            if (s < -1) s = -1;
+            int16Array[i] = s * 32767;
+        }
+        return new Uint8Array(int16Array.buffer);
+    }
+
+    // ====================== 播放音频 ======================
+
+    // 初始化播放环境（只调用一次）
+    function initPlayer() {
+        if (playAudioContext) return;
+        playAudioContext = new AudioContext({ sampleRate: 16000 });
+        playNode = playAudioContext.createScriptProcessor(256, 1, 1);
+
+        playNode.onaudioprocess = (e) => {
+            const output = e.outputBuffer.getChannelData(0);
+            for (let i = 0; i < output.length; i++) {
+                if (playBuffer.length > 0) {
+                    output[i] = playBuffer.shift();
+                } else {
+                    output[i] = 0;
+                }
+            }
+        };
+        playNode.connect(playAudioContext.destination);
+    }
+
+    // 收到音频数据 → 推入缓冲（不直接播放）
+    function playPCM(data) {
+        // if (!playAudioContext) initPlayer();
+
+        // // 转成 float32 音频
+        // const int16Data = new Int16Array(data.buffer);
+        // for (let i = 0; i < int16Data.length; i++) {
+        //     playBuffer.push(int16Data[i] / 32768.0);
+        // }
+
+        if (!playAudioContext) initPlayer();
+
+        // 确保 data 是 Uint8Array
+        const uint8Data = (data instanceof Uint8Array) ? data : new Uint8Array(data);
+
+        // 手动处理字节序（防止噪音的稳妥写法）
+        // 我们手动把每两个字节拼成一个 int16（小端序）
+        for (let i = 0; i < uint8Data.length; i += 2) {
+            // 低位字节
+            const low = uint8Data[i];
+            // 高位字节
+            const high = uint8Data[i + 1];
+
+            // 拼凑成 16位整数 (小端序逻辑)
+            // 注意：这里需要处理符号位，因为 JS 的位运算是 32 位的
+            let val = (high << 8) | low;
+            if (val >= 0x8000) val -= 0x10000;
+
+            playBuffer.push(val / 32768.0);
+        }
+    }
+
+    // ====================== 界面工具 ======================
+    function setStatus(text) {
+        document.getElementById("status").innerText = text;
+    }
+
+    // function addMessage(text, type) {
+    //     const div = document.createElement("div");
+    //     div.className = "message " + type;
+    //     div.innerText = text;
+    //     document.getElementById("chatBox").appendChild(div);
+    //     document.getElementById("chatBox").scrollTop = 9999;
+    // }
+
+    // 流式消息：首次创建，后续追加文字
+    function addMessage(text, type) {
+        const chatBox = document.getElementById("chatBox");
+
+        // 判断是谁的消息
+        let currentMsg = type === "me" ? currentMeMsg : currentOtherMsg;
+
+        // 1. 如果没有气泡 → 创建
+        if (!currentMsg) {
+            const div = document.createElement("div");
+            div.className = "message " + type;
+            div.innerText = text;
+            chatBox.appendChild(div);
+            chatBox.scrollTop = chatBox.scrollHeight;
+
+            // 保存到全局
+            if (type === "me") {
+                currentMeMsg = div;
+            } else {
+                currentOtherMsg = div;
+            }
+        } 
+        // 2. 如果已有气泡 → 只追加文字
+        else {
+            currentMsg.innerText += text;
+            chatBox.scrollTop = chatBox.scrollHeight;
+        }
+    }
+
+    // 一句话结束后调用：重置，下一句重新创建新气泡
+    function finishMessage(type) {
+        if (type === "me") {
+            currentMeMsg = null;
+        } else {
+            currentOtherMsg = null;
+        }
+    }
+</script>
+</body>
+</html>
